@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.1.7] - 2026-12-28
+
+Collect OpenCode 2 session events, including model usage and tool calls. Verified locally with OpenCode 2.6.7.
+
+A normal update preserves existing settings, including preview. To disable content capture on a previous preview installation, reinstall with `--capture-content none` and restart OpenCode.
+
 ## [0.1.6] - 2026-09-20
 
 ### Added

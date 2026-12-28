@@ -2,7 +2,7 @@
 
 Date: 2026-09-20
 
-Applicable release: `v0.1.6` and later
+Applicable release: `v0.1.7` and later
 
 ## 1. Requirements
 
@@ -127,7 +127,7 @@ If you want to pin a fixed version, replace `latest` with a specific release tag
 
 ```bash
 curl -fsSL https://github.com/GuanceCloud/opencode-otel-plugin/releases/latest/download/install-release.sh \
-  | bash -s -- v0.1.6 \
+  | bash -s -- v0.1.7 \
       --endpoint https://llm-openway.guance.com \
       --x-token <your-token>
 ```
