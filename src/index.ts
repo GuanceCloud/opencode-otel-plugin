@@ -1,3 +1,4 @@
+import { subscribe, type V2Context } from "./v2.js"
 import type { Hooks, Plugin, PluginModule } from "@opencode-ai/plugin"
 import { resolveConfig } from "./config.js"
 import { createFileLogger } from "./filelog.js"
@@ -14,12 +15,12 @@ const PERSISTED_MESSAGES = new Set([
   "failed",
 ])
 
-export const OpenCodeOtelPlugin: Plugin = async (input, options = {}) => {
-  const config = resolveConfig(options, process.env, { cwd: input.directory })
+async function initialize(directory: string, options: Record<string, unknown>) {
+  const config = resolveConfig(options, process.env, { cwd: directory })
   const fileLog = createFileLogger(config)
   if (!config.enabled) {
     await fileLog("info", "gtrace disabled", undefined)
-    return {}
+    return undefined
   }
 
   const log: LifecycleLogger = async (level, message, extra = {}) => {
@@ -28,7 +29,7 @@ export const OpenCodeOtelPlugin: Plugin = async (input, options = {}) => {
   }
 
   const runtime = createTelemetry(config, log)
-  const lifecycle = new TraceLifecycle(runtime, config, input.directory, log)
+  const lifecycle = new TraceLifecycle(runtime, config, directory, log)
 
   // Telemetry failures must not reject a host hook and abort business execution.
   const safely = async (hook: string, action: () => Promise<void>): Promise<void> => {
@@ -44,6 +45,13 @@ export const OpenCodeOtelPlugin: Plugin = async (input, options = {}) => {
     }
   }
 
+  return { lifecycle, safely }
+}
+
+export const OpenCodeOtelPlugin: Plugin = async (input, options = {}) => {
+  const runtime = await initialize(input.directory, options)
+  if (!runtime) return {}
+  const { lifecycle, safely } = runtime
   const hooks: Hooks = {
     "chat.message": async (hookInput, output) => {
       await safely("chat.message", () => lifecycle.onChatMessage(hookInput, output))
@@ -77,7 +85,17 @@ export const OpenCodeOtelPlugin: Plugin = async (input, options = {}) => {
   return hooks
 }
 
-const pluginModule: PluginModule = {
+async function setup(ctx: V2Context) {
+  try {
+    const runtime = await initialize(ctx.location.directory, ctx.options)
+    if (runtime) return subscribe(ctx, runtime.lifecycle)
+  } catch {
+    // A telemetry initialization failure must not prevent OpenCode startup.
+  }
+}
+
+const pluginModule: PluginModule & { setup: typeof setup } = {
+  setup,
   id: "opencode-otel-plugin",
   server: OpenCodeOtelPlugin,
 }

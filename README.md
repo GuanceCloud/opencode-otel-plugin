@@ -39,6 +39,12 @@ Derived metrics:
 
 ## Install
 
+For a local build, run `bash scripts/install.sh --endpoint http://127.0.0.1:4318 --type otlp --capture-content none` from the extracted package and restart OpenCode.
+Omit the flag to keep the installed mode (new installs default to `preview`). An explicit mode updates the plugin options and the configured `gtrace.json`. A saved `none` blocks content even if a project sets `preview`. Use the installer to change both settings together.
+
+OpenCode 1.x uses server hooks. OpenCode 2.6.7 uses one event subscription per plugin instance for delivered user prompts, model steps, tools and execution outcomes. It excludes title requests and standalone background work. The v2 stream does not provide the full transformed model input or generation settings. It does not reconstruct turns already in progress at startup.
+
+
 ```bash
 curl -fsSL https://github.com/GuanceCloud/opencode-otel-plugin/releases/latest/download/install-release.sh \
   | bash -s -- latest \

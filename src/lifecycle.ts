@@ -333,7 +333,6 @@ export class TraceLifecycle {
     if (existing) this.finishTurn(existing, "cancelled")
 
     this.llmInputs.delete(input.sessionID)
-    this.storeParts(output.parts)
     const userText = textFromParts(output.parts)
     if (!userText.trim() && output.parts.length === 0) return
 
@@ -354,7 +353,7 @@ export class TraceLifecycle {
           this.config.captureContent === "none" ? undefined : inputPreview.value,
         input_length: inputPreview.length,
         "gen_ai.request.variant": input.variant,
-        "session.title": session?.title,
+        "session.title": this.config.captureContent === "none" ? undefined : session?.title,
         "session.version": session?.version,
         session_create_at: session?.created,
         session_updated_at: session?.updated,
@@ -401,11 +400,12 @@ export class TraceLifecycle {
       provider?: { id?: string; name?: string; info?: { id?: string; name?: string } }
     },
     output: {
-      temperature: number
-      topP: number
-      topK: number
-      maxOutputTokens: number | undefined
+      temperature?: number
+      topP?: number
+      topK?: number
+      maxOutputTokens?: number
     },
+    startedAt = Date.now(),
   ): Promise<void> {
     // OpenCode uses an internal title agent to generate session titles.
     // It is not part of the user turn model flow.
@@ -427,7 +427,6 @@ export class TraceLifecycle {
       maxOutputTokens: output.maxOutputTokens,
     })
 
-    const startedAt = Date.now()
     const span = this.runtime.tracer.startSpan(
       "llm",
       {
@@ -512,6 +511,7 @@ export class TraceLifecycle {
     this.tools.set(key, toolState)
     turn.toolCount += 1
 
+    if (this.config.captureContent === "none") return
     for (const skill of await detectSkills(output.args, this.directory)) {
       if (toolState.skills.length === 0) {
         span.setAttributes(
@@ -554,7 +554,7 @@ export class TraceLifecycle {
           this.config.captureContent === "none"
             ? undefined
             : stringifySanitized(output.output, this.config.maxAttributeLength),
-        "gen_ai.tool.result.title": output.title,
+        "gen_ai.tool.result.title": this.config.captureContent === "none" ? undefined : output.title,
         "gen_ai.tool.result.metadata":
           this.config.captureContent === "none"
             ? undefined
@@ -571,6 +571,13 @@ export class TraceLifecycle {
       tool: input.tool,
       title: output.title,
     })
+  }
+
+  firstChunk(sessionID: string, at: number): void {
+    const llm = this.turns.get(sessionID)?.activeLlm
+    if (!llm || llm.firstChunkAt !== undefined) return
+    llm.firstChunkAt = at
+    llm.span.setAttribute("gen_ai.response.time_to_first_chunk", Math.max(0, at - llm.startedAt) / 1000)
   }
 
   async onEvent(event: {
@@ -610,7 +617,6 @@ export class TraceLifecycle {
       const part = event.properties.part as PartLike | undefined
       if (!part) return
       this.storeParts([part])
-      const turn = this.turns.get(part.sessionID)
       if (part.type === "tool" && part.callID && part.state?.status === "error") {
         const key = this.toolKey(part.sessionID, part.callID)
         const tool = this.tools.get(key)
@@ -639,17 +645,8 @@ export class TraceLifecycle {
           })
         }
       }
-      if (
-        turn?.activeLlm &&
-        turn.activeLlm.firstChunkAt === undefined &&
-        (part.type === "text" || part.type === "reasoning")
-      ) {
-        const firstChunkAt = part.time?.start ?? Date.now()
-        turn.activeLlm.firstChunkAt = firstChunkAt
-        turn.activeLlm.span.setAttribute(
-          "gen_ai.response.time_to_first_chunk",
-          Math.max(0, firstChunkAt - turn.activeLlm.startedAt) / 1000,
-        )
+      if (part.type === "text" || part.type === "reasoning") {
+        this.firstChunk(part.sessionID, part.time?.start ?? Date.now())
       }
       return
     }
@@ -707,10 +704,15 @@ export class TraceLifecycle {
   private async onAssistantCompleted(message: AssistantMessageLike): Promise<void> {
     if (this.completedMessages.has(message.id)) return
     this.completedMessages.add(message.id)
+    if (this.completedMessages.size > 4096) {
+      const oldest = this.completedMessages.values().next().value
+      if (oldest) this.completedMessages.delete(oldest)
+    }
     const turn = this.turns.get(message.sessionID)
     if (!turn) return
 
     const parts = [...(this.parts.get(message.id)?.values() ?? [])]
+    this.parts.delete(message.id)
     const outputText = textFromParts(parts)
     if (outputText) {
       turn.outputText = outputText
@@ -765,7 +767,7 @@ export class TraceLifecycle {
         turn.context,
       )
       if (message.error) {
-        span.setStatus({ code: SpanStatusCode.ERROR, message: errorMessage(message.error) })
+        span.setStatus({ code: SpanStatusCode.ERROR, message: this.config.captureContent === "none" ? undefined : errorMessage(message.error) })
       } else {
         span.setStatus({ code: SpanStatusCode.OK })
       }
@@ -814,7 +816,7 @@ export class TraceLifecycle {
       }),
     )
     if (status === "error") {
-      llm.span.setStatus({ code: SpanStatusCode.ERROR, message: errorMessage(message?.error) })
+      llm.span.setStatus({ code: SpanStatusCode.ERROR, message: this.config.captureContent === "none" ? undefined : errorMessage(message?.error) })
     } else if (status === "ok") {
       llm.span.setStatus({ code: SpanStatusCode.OK })
     }
@@ -887,7 +889,7 @@ export class TraceLifecycle {
         "gen_ai.usage.cache_write.input_tokens": turn.usage.cacheWrite,
         tool_count: turn.toolCount,
         final_status: finalStatus,
-        "session.title": session?.title,
+        "session.title": this.config.captureContent === "none" ? undefined : session?.title,
         session_updated_at: session?.updated,
         status: error || finalStatus === "cancelled" ? "error" : "ok",
         "error.type": error ? errorType(error) : undefined,
@@ -901,7 +903,7 @@ export class TraceLifecycle {
       }),
     )
     if (error) {
-      turn.span.setStatus({ code: SpanStatusCode.ERROR, message: errorMessage(error) })
+      turn.span.setStatus({ code: SpanStatusCode.ERROR, message: this.config.captureContent === "none" ? undefined : errorMessage(error) })
     } else {
       turn.span.setStatus({ code: SpanStatusCode.OK })
     }
@@ -914,6 +916,7 @@ export class TraceLifecycle {
     })
     turn.span.end()
     this.turns.delete(turn.sessionID)
+    this.llmInputs.delete(turn.sessionID)
     void this.log("info", "turn finished", {
       sessionID: turn.sessionID,
       finalStatus,

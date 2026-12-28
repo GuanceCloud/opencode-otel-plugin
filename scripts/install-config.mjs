@@ -66,16 +66,27 @@ function writeOpencodeConfig(options) {
       ? pluginUrl
       : pathToFileURL(String(pluginUrl)).href;
 
-  const plugins = Array.isArray(config.plugin) ? config.plugin : [];
-  const filtered = plugins.filter((item) => {
-    const source = Array.isArray(item) ? item[0] : item;
-    return !(typeof source === "string" && source.includes(pluginName));
-  });
-  filtered.push([
-    normalizedPluginUrl,
-    { captureContent },
-  ]);
-  config.plugin = filtered;
+  // OpenCode 2 applies native entries after legacy tuples. Keep one registration
+  // that both loaders can read, including any unrelated plugin options.
+  const previous = Object.create(null);
+  const keep = (item) => {
+    const [source, settings] = Array.isArray(item) ? item :
+      typeof item === "string" ? [item] : [item?.package, item?.options];
+    if (typeof source !== "string") return true;
+    if (source !== normalizedPluginUrl && source !== pluginName &&
+        !source.startsWith(pluginName + "@") && source !== process.env.OPENCODE_PLUGIN_DIR_RUNTIME) return true;
+    if (settings && typeof settings === "object") Object.assign(previous, settings);
+    return false;
+  };
+  const plugins = Array.isArray(config.plugin) ? config.plugin.filter(keep) : [];
+  if (Array.isArray(config.plugins)) config.plugins = config.plugins.filter(keep);
+  const runtimeFile = process.env.GTRACE_CONFIG_FILE_RUNTIME;
+  const runtime = runtimeFile ? readJsonObject(runtimeFile) : {};
+  const saved = runtime.captureContent ?? runtime.capture_content;
+  const existing = saved === "none" ? saved : previous.captureContent || saved;
+  previous.captureContent = captureContent || existing || process.env.OPENCODE_OTEL_CAPTURE_CONTENT || "preview";
+  plugins.push([normalizedPluginUrl, previous]);
+  config.plugin = plugins;
 
   if (!config.experimental || typeof config.experimental !== "object" || Array.isArray(config.experimental)) {
     config.experimental = {};
@@ -139,6 +150,10 @@ function writeGtraceConfig(options) {
 
   const config = readJsonObject(configFile, {});
 
+  if (process.env.OPENCODE_VARIANT_RUNTIME === "opencode" && process.env.OPENCODE_CAPTURE_CONTENT_RUNTIME) {
+    config.captureContent = process.env.OPENCODE_CAPTURE_CONTENT_RUNTIME;
+  }
+
   if (typeof scriptEnabled === "boolean") {
     config.enabled = scriptEnabled;
   } else if (typeof config.enabled !== "boolean") {
@@ -183,7 +198,7 @@ function optionsFromEnvironment(action) {
       configFile: process.env.OPENCODE_CONFIG_FILE_RUNTIME,
       pluginUrl: process.env.OPENCODE_PLUGIN_URL_RUNTIME,
       pluginName: process.env.OPENCODE_PLUGIN_NAME_RUNTIME,
-      captureContent: process.env.OPENCODE_CAPTURE_CONTENT_RUNTIME || "preview",
+      captureContent: process.env.OPENCODE_CAPTURE_CONTENT_RUNTIME,
     };
   }
   return {

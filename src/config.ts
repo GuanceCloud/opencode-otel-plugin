@@ -183,6 +183,9 @@ function resolveGtraceConfig(context: ResolveConfigContext): {
     values: {
       ...globalConfig.values,
       ...localConfig.values,
+      // A project file cannot relax a user-level opt-out.
+      ...(globalConfig.values.captureContent === "none" || globalConfig.values.capture_content === "none"
+        ? { captureContent: "none" } : {}),
     },
     loadedFiles,
     warnings,
@@ -257,6 +260,7 @@ export function resolveConfig(
   }
   const gtrace = resolveGtraceConfig({ ...context, variant, configDir })
   const gtraceValues = gtrace.values
+  const savedMode = variant === "opencode" ? gtraceValues.captureContent ?? gtraceValues.capture_content : undefined
   const endpoint = endpointValue(
     options.endpoint ?? env.OPENCODE_OTEL_ENDPOINT ?? gtraceValues.endpoint ?? gtraceValues.base_url,
     DEFAULT_ENDPOINT,
@@ -344,7 +348,7 @@ export function resolveConfig(
     agentId: stringValue(options.agentId ?? env.OPENCODE_OTEL_AGENT_ID, variant),
     agentName: stringValue(options.agentName ?? env.OPENCODE_OTEL_AGENT_NAME, variant === "mimo" ? "MiMo Code" : "OpenCode"),
     agentVersion: stringValue(options.agentVersion ?? env.OPENCODE_OTEL_AGENT_VERSION, "unknown"),
-    captureContent: captureMode(options.captureContent ?? env.OPENCODE_OTEL_CAPTURE_CONTENT),
+    captureContent: savedMode === "none" ? "none" : captureMode(options.captureContent ?? env.OPENCODE_OTEL_CAPTURE_CONTENT ?? savedMode),
     maxAttributeLength: integerValue(
       options.maxAttributeLength ?? env.OPENCODE_OTEL_MAX_ATTRIBUTE_LENGTH,
       4096,
