@@ -38,6 +38,17 @@ describe("config resolution", () => {
     expect(config.captureContent).toBe("none")
   })
 
+  it("keeps an OpenCode opt-out across host options and project defaults", () => {
+    const context = emptyContext()
+    const dir = join(context.home, ".config", "opencode")
+    mkdirSync(dir, { recursive: true })
+    mkdirSync(join(context.cwd, ".opencode"))
+    writeFileSync(join(dir, "gtrace.json"), '{"captureContent":"none"}')
+    writeFileSync(join(context.cwd, ".opencode", "gtrace.json"), '{"captureContent":"preview"}')
+    expect(resolveConfig({ captureContent: "preview" }, {}, context).captureContent).toBe("none")
+    expect(resolveConfig({ captureContent: "none" }, { OPENCODE_OTEL_CAPTURE_CONTENT: "full" }, emptyContext()).captureContent).toBe("none")
+  })
+
   it("supports codex-otel-plugin style endpoint plus signal paths", () => {
     const config = resolveConfig(
       {

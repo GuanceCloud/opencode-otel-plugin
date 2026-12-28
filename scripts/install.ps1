@@ -8,7 +8,7 @@ param(
   [string]$MetricsPath,
   [string[]]$Header = @(),
   [string[]]$Tag = @(),
-  [string]$CaptureContent = "preview",
+  [string]$CaptureContent,
   [string]$ConfigFile,
   [string]$OpenCodeConfig,
   [string]$PluginDir,
@@ -140,6 +140,7 @@ if ($Variant -eq "mimo") {
 if (-not $NoConfig) {
   $env:OPENCODE_VARIANT_RUNTIME = $Variant
   $env:OPENCODE_PLUGIN_DIR_RUNTIME = $PluginDir
+  $env:GTRACE_CONFIG_FILE_RUNTIME = $ConfigFile
   $env:OPENCODE_CONFIG_FILE_RUNTIME = $OpenCodeConfig
   $env:OPENCODE_PLUGIN_URL_RUNTIME = $PluginDir
   $env:OPENCODE_PLUGIN_NAME_RUNTIME = "opencode-otel-plugin"

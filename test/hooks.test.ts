@@ -2,7 +2,7 @@ import type { Hooks, Plugin } from "@opencode-ai/plugin"
 import { ROOT_CONTEXT, trace } from "@opentelemetry/api"
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-base"
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { OpenCodeOtelPlugin } from "../src/index.js"
+import plugin, { OpenCodeOtelPlugin } from "../src/index.js"
 import { TraceLifecycle } from "../src/lifecycle.js"
 import { createTelemetry } from "../src/telemetry.js"
 import { createFileLogger } from "../src/filelog.js"
@@ -12,7 +12,7 @@ vi.mock("../src/filelog.js", () => ({ createFileLogger: vi.fn() }))
 
 afterEach(() => vi.restoreAllMocks())
 
-async function setup() {
+function mockRuntime() {
   const exporter = new InMemorySpanExporter()
   const provider = new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
   const log = vi.fn().mockResolvedValue(undefined)
@@ -23,6 +23,11 @@ async function setup() {
     recordWorkflow: vi.fn(), recordOperation: vi.fn(), recordTokenUsage: vi.fn(),
     forceFlush: () => provider.forceFlush(), shutdown: () => provider.shutdown(),
   })
+  return { exporter, provider, log }
+}
+
+async function setup() {
+  const { exporter, provider, log } = mockRuntime()
   const hooks = await OpenCodeOtelPlugin({ directory: "/tmp" } as Parameters<Plugin>[0], {
     enabled: true, captureContent: "full",
   })
@@ -71,5 +76,57 @@ describe("host hook isolation", () => {
       expect(spy).toHaveBeenCalledTimes(3)
       expect(output).toEqual({ output: "business result" })
     } finally { await provider.shutdown() }
+  })
+})
+
+describe("OpenCode 2.6 event stream", () => {
+  it.each(["succeeded", "interrupted", "failed"])("handles %s once and releases the subscription", async (terminal) => {
+    expect(plugin.server).toBe(OpenCodeOtelPlugin)
+    const { provider, exporter } = mockRuntime()
+    const shutdown = vi.spyOn(provider, "shutdown")
+    const now = Date.now() - 100
+    const step = { assistantMessageID: "answer" }
+    const tool = { ...step, id: "call" }
+    const events = [
+      ["inbox.enqueued", { inboxID: "user", item: { type: "user", payload: { text: "PRIVATE_input" } } }],
+      ["inbox.delivered", { inboxID: "user" }],
+      ["step.started", { ...step, started: now, agent: "build", model: { id: "model", providerID: "local" } }],
+      ["step.first-token", step],
+      ["tool.input.started", { ...tool, name: "shell" }],
+      ["tool.called", { ...tool, input: { command: "PRIVATE_command" } }],
+      ["tool.success", { ...tool, content: [{ text: "PRIVATE_result" }], metadata: { title: "PRIVATE_title" } }],
+      ["text.ended", { ...step, ordinal: 0, text: "PRIVATE_output" }],
+      ["step.streamed", step],
+      ["step.ended", { ...step, finish: "stop", tokens: { input: 5, output: 2, reasoning: 0, cache: { read: 0, write: 0 } } }],
+      ["execution." + terminal, {}],
+    ] as const
+    const subscribe = vi.fn(async function* ({ signal, types }) {
+      for (const [seq, [name, fields]] of events.entries()) {
+        const type = "session." + name
+        if (!types.includes(type)) continue
+        const event = { type, created: now + seq, durable: { seq }, data: { sessionID: "s", ...fields } }
+        yield event
+        yield event
+      }
+      await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }))
+    })
+    vi.stubEnv("OPENCODE_OTEL_CAPTURE_CONTENT", "full")
+    try {
+      const cleanup = await plugin.setup({ location: { directory: "/tmp" }, options: { captureContent: "none" }, event: { subscribe } })
+      expect(subscribe).toHaveBeenCalledTimes(1)
+      await vi.waitFor(() => expect(exporter.getFinishedSpans()).toHaveLength(4))
+      const spans = exporter.getFinishedSpans()
+      expect(spans.map(s => s.name)).toEqual(["tool:shell", "llm", "assistant", "invoke_agent"])
+      expect(spans[1]?.attributes["gen_ai.response.time_to_first_chunk"]).toBe(0.003)
+      expect(spans[3]?.attributes["gen_ai.usage.input_tokens"]).toBe(5)
+      expect(spans[3]?.attributes.final_status).toBe(terminal === "succeeded" ? "completed" : "cancelled")
+      expect(JSON.stringify(spans.map(s => [s.attributes, s.status]))).not.toContain("PRIVATE")
+      await cleanup!()
+      await cleanup!()
+      expect(shutdown).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.unstubAllEnvs()
+      await provider.shutdown()
+    }
   })
 })

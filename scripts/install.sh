@@ -12,7 +12,7 @@ ENDPOINT="${GTRACE_ENDPOINT:-${OPENCODE_OTEL_ENDPOINT:-}}"
 TRACE_PATH="${GTRACE_TRACE_PATH:-${OPENCODE_OTEL_TRACE_PATH:-}}"
 METRICS_PATH="${GTRACE_METRICS_PATH:-${OPENCODE_OTEL_METRICS_PATH:-}}"
 X_TOKEN="${GTRACE_X_TOKEN:-${X_TOKEN:-}}"
-CAPTURE_CONTENT="${OPENCODE_OTEL_CAPTURE_CONTENT:-preview}"
+CAPTURE_CONTENT=""
 WRITE_CONFIG=1
 SCRIPT_ENABLED=""
 TAGS=()
@@ -78,7 +78,7 @@ Options:
   --metrics-path      Metrics route. Defaults to v1/write/otel-metrics for gtrace and otel/v1/metrics for otlp.
   --header            Extra HTTP header as KEY=VALUE. Can be repeated.
   --tag               Global resource attribute as KEY=VALUE. Written to resourceAttributes. Can be repeated.
-  --capture-content   Plugin captureContent option. Default: preview.
+  --capture-content   Keep the installed mode unless specified (new installs: preview).
   --config-file       gtrace.json path. Default: ~/.config/opencode/gtrace.json.
   --opencode-config   OpenCode config path. Default: ~/.config/opencode/opencode.json.
   --plugin-dir        Plugin install directory. Default: ~/.config/opencode/plugins/opencode-otel-plugin.
@@ -217,6 +217,7 @@ case "$VARIANT" in
     OPENCODE_CONFIG_FILE="${OPENCODE_CONFIG_FILE:-$OPENCODE_HOME/opencode.json}"
     ;;
   mimo)
+    CAPTURE_CONTENT="${CAPTURE_CONTENT:-${OPENCODE_OTEL_CAPTURE_CONTENT:-preview}}"
     [[ -z "${MIMOCODE_HOME:-}" || "$MIMOCODE_HOME" == /* ]] || { echo "MIMOCODE_HOME must be an absolute path" >&2; exit 2; }
     [[ -z "${MIMOCODE_CONFIG_DIR:-}" || "$MIMOCODE_CONFIG_DIR" == /* ]] || { echo "MIMOCODE_CONFIG_DIR must be an absolute path" >&2; exit 2; }
     MIMO_XDG_CONFIG="$HOME/.config"
@@ -298,6 +299,7 @@ sync_plugin_runtime() {
 write_opencode_config() {
   OPENCODE_VARIANT_RUNTIME="$VARIANT" \
   OPENCODE_PLUGIN_DIR_RUNTIME="$PLUGIN_DIR" \
+  GTRACE_CONFIG_FILE_RUNTIME="$CONFIG_FILE" \
   OPENCODE_CONFIG_FILE_RUNTIME="$OPENCODE_CONFIG_FILE" \
   OPENCODE_PLUGIN_URL_RUNTIME="file://$PLUGIN_DIR" \
   OPENCODE_PLUGIN_NAME_RUNTIME="$PLUGIN_NAME" \
@@ -316,6 +318,8 @@ write_gtrace_config() {
   fi
 
   GTRACE_CONFIG_FILE_RUNTIME="$CONFIG_FILE" \
+  OPENCODE_VARIANT_RUNTIME="$VARIANT" \
+  OPENCODE_CAPTURE_CONTENT_RUNTIME="$CAPTURE_CONTENT" \
   GTRACE_ENDPOINT_RUNTIME="$ENDPOINT" \
   GTRACE_TRACE_PATH_RUNTIME="$TRACE_PATH" \
   GTRACE_METRICS_PATH_RUNTIME="$METRICS_PATH" \
