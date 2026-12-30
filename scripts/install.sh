@@ -217,7 +217,6 @@ case "$VARIANT" in
     OPENCODE_CONFIG_FILE="${OPENCODE_CONFIG_FILE:-$OPENCODE_HOME/opencode.json}"
     ;;
   mimo)
-    CAPTURE_CONTENT="${CAPTURE_CONTENT:-${OPENCODE_OTEL_CAPTURE_CONTENT:-preview}}"
     [[ -z "${MIMOCODE_HOME:-}" || "$MIMOCODE_HOME" == /* ]] || { echo "MIMOCODE_HOME must be an absolute path" >&2; exit 2; }
     [[ -z "${MIMOCODE_CONFIG_DIR:-}" || "$MIMOCODE_CONFIG_DIR" == /* ]] || { echo "MIMOCODE_CONFIG_DIR must be an absolute path" >&2; exit 2; }
     MIMO_XDG_CONFIG="$HOME/.config"
@@ -288,6 +287,10 @@ sync_plugin_runtime() {
   if [[ -f "$REPO_ROOT/package-lock.json" ]]; then
     cp "$REPO_ROOT/package-lock.json" "$PLUGIN_DIR/package-lock.json"
   fi
+  if [[ -f "$REPO_ROOT/docs/telemetry-privacy.md" ]]; then
+    mkdir -p "$PLUGIN_DIR/docs"
+    cp "$REPO_ROOT/docs/telemetry-privacy.md" "$PLUGIN_DIR/docs/"
+  fi
   if [[ -f "$REPO_ROOT/README.md" ]]; then
     cp "$REPO_ROOT/README.md" "$PLUGIN_DIR/README.md"
   fi
@@ -345,7 +348,7 @@ if [[ "$WRITE_CONFIG" -eq 1 ]]; then
   write_opencode_config
   log "updated $VARIANT config: $OPENCODE_CONFIG_FILE"
 
-  if [[ -n "$ENDPOINT" || -f "$CONFIG_FILE" || -n "$SCRIPT_ENABLED" ]]; then
+  if [[ -n "$ENDPOINT" || -f "$CONFIG_FILE" || -n "$SCRIPT_ENABLED" || -n "$CAPTURE_CONTENT" ]]; then
     write_gtrace_config
     log "updated gtrace config: $CONFIG_FILE"
     if [[ -n "$ENDPOINT" ]]; then

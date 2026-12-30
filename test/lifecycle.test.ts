@@ -220,6 +220,7 @@ describe("trace lifecycle", () => {
         provider: { info: { id: "openai" } },
       },
       { temperature: 0.2, topP: 1, topK: 0, maxOutputTokens: 4096 },
+      now,
     )
     await lifecycle.onEvent({
       type: "message.part.updated",

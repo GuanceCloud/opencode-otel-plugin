@@ -6,6 +6,7 @@ import {
   type SpanOptions,
 } from "@opentelemetry/api"
 import type { PluginConfig } from "./config.js"
+import { filter, type Category } from "./privacy.js"
 import { captureText, preview, stringifySanitized } from "./redaction.js"
 import { detectSkills, type SkillInfo } from "./skills.js"
 import type { TelemetryRuntime } from "./telemetry.js"
@@ -61,8 +62,10 @@ interface TurnState {
   context: Context
   startedAt: number
   inputText: string
+  inputLength: number
   inputMessages?: string
   outputText: string
+  outputLength: number
   outputMessages?: string
   responseModel?: string
   responseProvider?: string
@@ -107,6 +110,7 @@ interface PartLike {
   messageID: string
   type: string
   text?: string
+  textLength?: number
   time?: { start?: number; end?: number; created?: number }
   callID?: string
   tool?: string
@@ -164,115 +168,113 @@ function errorMessage(error: unknown): string | undefined {
   return undefined
 }
 
-function textFromParts(parts: PartLike[]): string {
-  return parts
-    .filter((part) => part.type === "text" && typeof part.text === "string")
-    .map((part) => part.text)
-    .join("")
+const argumentPath = "gen_ai.tool.call.arguments"
+const resultPath = "gen_ai.tool.call.result"
+const inputPath = "gen_ai.input.messages.0.parts.0.content"
+
+function safe(config: PluginConfig, category: Category, path: string, value: unknown) {
+  return config.captureContent === "none" ? undefined : filter(config.privacy, category, path, value)
 }
 
-function capturedValue(value: unknown, config: PluginConfig): string | undefined {
+function serialize(config: PluginConfig, value: unknown): string | undefined {
   if (value === undefined) return undefined
-  if (typeof value === "string") {
-    return captureText(value, config.captureContent, config.maxAttributeLength)
-  }
-  return stringifySanitized(value, config.maxAttributeLength)
+  return typeof value === "string"
+    ? captureText(value, config.captureContent, config.maxAttributeLength)
+    : stringifySanitized(value, config.maxAttributeLength)
 }
 
-function messageParts(parts: PartLike[], config: PluginConfig): Array<Record<string, unknown>> {
-  const content: Array<Record<string, unknown>> = []
-  for (const part of parts) {
+function capture(config: PluginConfig, category: Category, path: string, value: unknown) {
+  return serialize(config, safe(config, category, path, value))
+}
+
+// A derived field can have its own path rules. Category-wide patterns
+// already ran on its source and must not edit replacement text again.
+function derived(config: PluginConfig, category: Category, path: string, text?: string): string {
+  if (!text || config.captureContent === "none") return ""
+  const value = filter(config.privacy, category, path, text, true)
+  return typeof value === "string" ? value : ""
+}
+
+function capturedError(config: PluginConfig, error: unknown) {
+  if (config.captureContent === "none" || config.privacy.categories.assistantOutput === false) return undefined
+  return capture(config, "assistantOutput", "error.message", errorMessage(error))
+}
+
+// Build previews and LLM copies from the same source-filtered parts.
+function messageState(role: "user" | "assistant", parts: PartLike[], config: PluginConfig): LlmInputState {
+  const content: Record<string, unknown>[] = []
+  const texts: string[] = []
+  const originals: string[] = []
+  let length = 0
+  const source = role === "user" ? "userInput" : "assistantOutput"
+  const direction = role === "user" ? "input" : "output"
+  for (const [index, part] of parts.slice(0, 100).entries()) {
     if (part.type === "text" || part.type === "reasoning") {
-      if (typeof part.text !== "string") continue
+      if (part.type === "text") length += part.textLength ?? part.text?.length ?? 0
+      if (typeof part.text !== "string" || part.text.length > 262144) continue
+      const path = `gen_ai.${direction}.messages.0.parts.${index}.content`
+      if (config.captureContent === "none" || config.privacy.categories[source] === false) continue
+      if (part.type === "text") originals.push(part.text)
+      const value = safe(config, source, path, part.text)
+      if (typeof value !== "string") continue
+      content.push({ type: part.type, content: serialize(config, value) })
+      if (part.type === "text") texts.push(value)
+    } else if (part.type === "tool" && part.tool && config.captureContent !== "none") {
       content.push({
-        type: part.type,
-        content: captureText(part.text, config.captureContent, config.maxAttributeLength),
+        type: "tool_call", name: part.tool, id: part.callID,
+        arguments: capture(config, "toolArguments", argumentPath, part.state?.input),
       })
-      continue
     }
-    if (part.type !== "tool" || !part.tool) continue
-    content.push({
-      type: "tool_call",
-      name: part.tool,
-      id: part.callID,
-      arguments: capturedValue(part.state?.input, config),
-    })
   }
-  return content
-}
-
-function messagePayload(role: string, parts: PartLike[], config: PluginConfig): string | undefined {
-  if (config.captureContent === "none") return undefined
-  const content = messageParts(parts, config)
-  if (content.length === 0) return undefined
-  return stringifySanitized([{ role, parts: content }], config.maxAttributeLength)
-}
-
-function toolResponseMessages(
-  parts: PartLike[],
-  config: PluginConfig,
-): Array<Record<string, unknown>> {
-  const messages: Array<Record<string, unknown>> = []
-  for (const part of parts) {
-    if (part.type !== "tool" || !part.tool || !part.state) continue
-    if (part.state.status !== "completed" && part.state.status !== "error") continue
-
-    const output = capturedValue(part.state.output, config)
-    const error = capturedValue(part.state.error, config)
-    if (output === undefined && error === undefined) continue
-    messages.push({
-      role: "tool",
-      name: part.tool,
-      parts: [{
-        type: "tool_call_response",
-        id: part.callID,
-        response: error === undefined
-          ? output
-          : {
-              ...(output === undefined ? {} : { output }),
-              error,
-            },
-      }],
-    })
+  // Joining fragments can create a new match across a part boundary.
+  // Do not export fragmented originals if a joined edit cannot be mapped back.
+  let joined = texts.join("")
+  if (originals.length > 1) {
+    const raw = originals.join("")
+    const filtered = safe(config, source, `gen_ai.${direction}.messages.0.content`, raw)
+    if (filtered !== raw && filtered !== joined) {
+      joined = ""
+      for (const item of content) if (item.type === "text") delete item.content
+    }
   }
-  return messages
+  return {
+    messages: content.length ? stringifySanitized([{ role, parts: content }], config.maxAttributeLength) : undefined,
+    text: derived(config, source, direction + "_preview", joined),
+    length,
+  }
 }
 
-function llmInputState(
-  transformed: TransformedMessageLike[],
-  config: PluginConfig,
-): LlmInputState | undefined {
+function llmInputState(transformed: TransformedMessageLike[], config: PluginConfig): LlmInputState | undefined {
   for (let index = transformed.length - 1; index >= 0; index -= 1) {
     const message = transformed[index]
     if (!message) continue
-    if (message.info.role === "assistant") {
-      const completedTools = message.parts.filter(
-        (part) =>
-          part.type === "tool" &&
-          (part.state?.status === "completed" || part.state?.status === "error"),
-      )
-      if (completedTools.length === 0) continue
-      const text = completedTools
-        .map((part) => part.state?.output ?? part.state?.error ?? "")
-        .join("\n")
-      return {
-        messages:
-          config.captureContent === "none"
-            ? undefined
-            : stringifySanitized(
-                toolResponseMessages(completedTools, config),
-                config.maxAttributeLength,
-              ),
-        text,
-        length: text.length,
-      }
+    if (message.info.role === "user") return messageState("user", message.parts, config)
+    if (message.info.role !== "assistant") continue
+    const completed = message.parts.filter(part => part.type === "tool" &&
+      (part.state?.status === "completed" || part.state?.status === "error"))
+    if (!completed.length) continue
+    const messages: Record<string, unknown>[] = []
+    const texts: string[] = []
+    let length = 0
+    for (const part of completed.slice(0, 100)) {
+      const state = part.state!
+      length += (state.output ?? state.error ?? "").length
+      const rawOutput = safe(config, "toolResults", resultPath, state.output)
+      const rawError = safe(config, "toolResults", resultPath + ".error", state.error)
+      const output = serialize(config, rawOutput)
+      const error = serialize(config, rawError)
+      if (output === undefined && error === undefined) continue
+      const body = rawOutput ?? rawError
+      if (typeof body === "string") texts.push(body)
+      messages.push({
+        role: "tool", name: part.tool,
+        parts: [{ type: "tool_call_response", id: part.callID,
+          response: error === undefined ? output : { output, error } }],
+      })
     }
-    if (message.info.role !== "user") continue
-    const text = textFromParts(message.parts)
     return {
-      messages: messagePayload("user", message.parts, config),
-      text,
-      length: text.length,
+      messages: messages.length ? stringifySanitized(messages, config.maxAttributeLength) : undefined,
+      text: derived(config, "toolResults", "input_preview", texts.join("\n")), length,
     }
   }
   return undefined
@@ -320,6 +322,10 @@ export class TraceLifecycle {
     private readonly log: LifecycleLogger,
   ) {}
 
+  allows(category: Category): boolean {
+    return this.config.captureContent !== "none" && this.config.privacy.categories[category] !== false
+  }
+
   async onChatMessage(
     input: {
       sessionID: string
@@ -333,12 +339,11 @@ export class TraceLifecycle {
     if (existing) this.finishTurn(existing, "cancelled")
 
     this.llmInputs.delete(input.sessionID)
-    const userText = textFromParts(output.parts)
-    if (!userText.trim() && output.parts.length === 0) return
+    if (!output.parts.length) return
+    const { text: userText, messages: inputMessages, length } = messageState("user", output.parts, this.config)
 
     const session = this.sessions.get(input.sessionID)
     const inputPreview = preview(userText, this.config.maxAttributeLength)
-    const inputMessages = messagePayload("user", output.parts, this.config)
     const span = this.runtime.tracer.startSpan("invoke_agent", {
       startTime: output.message.time.created,
       attributes: attributes({
@@ -349,11 +354,10 @@ export class TraceLifecycle {
         "gen_ai.provider.name": input.model?.providerID ?? output.message.model.providerID,
         "gen_ai.agent.name": input.agent ?? output.message.agent ?? this.config.agentName,
         "gen_ai.input.messages": inputMessages,
-        input_preview:
-          this.config.captureContent === "none" ? undefined : inputPreview.value,
-        input_length: inputPreview.length,
+        input_preview: inputPreview.value || undefined,
+        input_length: length,
         "gen_ai.request.variant": input.variant,
-        "session.title": this.config.captureContent === "none" ? undefined : session?.title,
+        "session.title": session?.title,
         "session.version": session?.version,
         session_create_at: session?.created,
         session_updated_at: session?.updated,
@@ -366,8 +370,10 @@ export class TraceLifecycle {
       context: this.runtime.contextFor(span),
       startedAt: output.message.time.created,
       inputText: userText,
+      inputLength: length,
       inputMessages,
       outputText: "",
+      outputLength: 0,
       toolCount: 0,
       usage: { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
     })
@@ -376,7 +382,7 @@ export class TraceLifecycle {
       agent: input.agent ?? output.message.agent,
       providerID: input.model?.providerID ?? output.message.model.providerID,
       modelID: input.model?.modelID ?? output.message.model.modelID,
-      inputLength: userText.length,
+      inputLength: length,
       inputParts: output.parts.length,
     })
   }
@@ -388,6 +394,7 @@ export class TraceLifecycle {
     const latest = output.messages.at(-1)
     const sessionID = latest?.info.sessionID
     if (!sessionID) return
+    this.llmInputs.delete(sessionID)
     const captured = llmInputState(output.messages, this.config)
     if (captured) this.llmInputs.set(sessionID, captured)
   }
@@ -414,7 +421,7 @@ export class TraceLifecycle {
     const currentInput = this.llmInputs.get(input.sessionID) ?? {
       messages: turn.inputMessages,
       text: turn.inputText,
-      length: turn.inputText.length,
+      length: turn.inputLength,
     }
     if (turn.activeLlm) this.finishLlm(turn, undefined, "unset")
     await this.log("debug", "llm request started", {
@@ -441,7 +448,7 @@ export class TraceLifecycle {
             input.provider?.info?.id ?? input.provider?.id ?? input.model.providerID,
           "gen_ai.input.messages": currentInput.messages,
           input_preview:
-            this.config.captureContent !== "none"
+            currentInput.text
               ? preview(currentInput.text, this.config.maxAttributeLength).value
               : undefined,
           input_length: currentInput.length,
@@ -478,6 +485,7 @@ export class TraceLifecycle {
       tool: input.tool,
     })
 
+    const args = safe(this.config, "toolArguments", argumentPath, output.args)
     const span = this.runtime.tracer.startSpan(
       `tool:${input.tool}`,
       {
@@ -487,14 +495,8 @@ export class TraceLifecycle {
           "gen_ai.operation.name": "execute_tool",
           "gen_ai.tool.name": input.tool,
           "gen_ai.tool.call.id": input.callID,
-          "gen_ai.tool.call.arguments":
-            this.config.captureContent === "none"
-              ? undefined
-              : stringifySanitized(output.args, this.config.maxAttributeLength),
-          tool_command:
-            this.config.captureContent === "none"
-              ? undefined
-              : this.toolCommand(input.tool, output.args),
+          "gen_ai.tool.call.arguments": serialize(this.config, args),
+          tool_command: this.toolCommand(input.tool, args),
           "triggered_by.llm_span_id": turn.lastLlmSpanID,
           status: "ok",
         }),
@@ -511,8 +513,17 @@ export class TraceLifecycle {
     this.tools.set(key, toolState)
     turn.toolCount += 1
 
-    if (this.config.captureContent === "none") return
-    for (const skill of await detectSkills(output.args, this.directory)) {
+    if (args === undefined || !this.allows("toolResults")) return
+    // Never interpret a configured replacement as a new path to read.
+    for (const raw of await detectSkills(args, this.directory, output.args)) {
+      const name = capture(this.config, "toolResults", "gen_ai.skill.name", raw.name)
+      const path = capture(this.config, "toolArguments", "gen_ai.skill.path", raw.path)
+      if (!name || !path) continue
+      const skill = {
+        name, path, sourceType: raw.sourceType,
+        description: capture(this.config, "toolResults", "gen_ai.skill.description", raw.description),
+        version: capture(this.config, "toolResults", "gen_ai.skill.version", raw.version),
+      }
       if (toolState.skills.length === 0) {
         span.setAttributes(
           attributes({
@@ -550,15 +561,10 @@ export class TraceLifecycle {
 
     state.span.setAttributes(
       attributes({
-        "gen_ai.tool.call.result":
-          this.config.captureContent === "none"
-            ? undefined
-            : stringifySanitized(output.output, this.config.maxAttributeLength),
-        "gen_ai.tool.result.title": this.config.captureContent === "none" ? undefined : output.title,
-        "gen_ai.tool.result.metadata":
-          this.config.captureContent === "none"
-            ? undefined
-            : stringifySanitized(output.metadata, this.config.maxAttributeLength),
+        "gen_ai.tool.call.result": capture(this.config, "toolResults", resultPath,
+          output.output === undefined ? "[Unserializable]" : output.output),
+        "gen_ai.tool.result.title": capture(this.config, "toolResults", "gen_ai.tool.result.title", output.title),
+        "gen_ai.tool.result.metadata": capture(this.config, "toolResults", "gen_ai.tool.result.metadata", output.metadata),
         tool_result_status: "success",
         status: "ok",
       }),
@@ -569,7 +575,6 @@ export class TraceLifecycle {
       sessionID: input.sessionID,
       callID: input.callID,
       tool: input.tool,
-      title: output.title,
     })
   }
 
@@ -596,7 +601,8 @@ export class TraceLifecycle {
         | undefined
       if (info?.id) {
         this.sessions.set(info.id, {
-          title: info.title,
+          title: serialize(this.config, derived(this.config, "userInput", "session.title",
+            safe(this.config, "userInput", inputPath, info.title) as string | undefined) || undefined),
           version: info.version,
           directory: info.directory,
           created: info.time?.created,
@@ -604,7 +610,6 @@ export class TraceLifecycle {
         })
         await this.log("debug", "session metadata updated", {
           sessionID: info.id,
-          title: info.title,
           version: info.version,
           directory: info.directory,
           eventType: event.type,
@@ -616,7 +621,7 @@ export class TraceLifecycle {
     if (event.type === "message.part.updated") {
       const part = event.properties.part as PartLike | undefined
       if (!part) return
-      this.storeParts([part])
+      this.storePart(part)
       if (part.type === "tool" && part.callID && part.state?.status === "error") {
         const key = this.toolKey(part.sessionID, part.callID)
         const tool = this.tools.get(key)
@@ -624,15 +629,8 @@ export class TraceLifecycle {
           const type = part.state.error ? "ToolExecutionError" : "UnknownToolError"
           tool.span.setAttributes(
             attributes({
-              "gen_ai.tool.call.result":
-                this.config.captureContent === "none"
-                  ? undefined
-                  : stringifySanitized(part.state.error ?? "", this.config.maxAttributeLength),
+              "gen_ai.tool.call.result": capture(this.config, "toolResults", resultPath + ".error", part.state.error),
               tool_result_status: "error",
-              reason:
-                this.config.captureContent === "none"
-                  ? undefined
-                  : stringifySanitized(part.state.error ?? "", this.config.maxAttributeLength),
             }),
           )
           this.finishTool(tool, "error", type)
@@ -667,8 +665,8 @@ export class TraceLifecycle {
         if (turn.activeLlm) this.finishLlm(turn, undefined, "unset")
         this.finishTurn(turn, "completed")
       }
-      await this.runtime.forceFlush().catch((error: unknown) =>
-        this.log("warn", "otlp forceFlush failed", { error: errorMessage(error) }),
+      await this.runtime.forceFlush().catch(() =>
+        this.log("warn", "otlp forceFlush failed"),
       )
       return
     }
@@ -682,11 +680,10 @@ export class TraceLifecycle {
       await this.log("warn", "received session.error", {
         sessionID,
         errorType: errorType(error),
-        errorMessage: errorMessage(error),
       })
       this.finishTurn(turn, "cancelled", error)
-      await this.runtime.forceFlush().catch((flushError: unknown) =>
-        this.log("warn", "otlp forceFlush failed", { error: errorMessage(flushError) }),
+      await this.runtime.forceFlush().catch(() =>
+        this.log("warn", "otlp forceFlush failed"),
       )
     }
   }
@@ -702,8 +699,9 @@ export class TraceLifecycle {
   }
 
   private async onAssistantCompleted(message: AssistantMessageLike): Promise<void> {
-    if (this.completedMessages.has(message.id)) return
-    this.completedMessages.add(message.id)
+    const key = this.messageKey(message.sessionID, message.id)
+    if (this.completedMessages.has(key)) return
+    this.completedMessages.add(key)
     if (this.completedMessages.size > 4096) {
       const oldest = this.completedMessages.values().next().value
       if (oldest) this.completedMessages.delete(oldest)
@@ -711,12 +709,14 @@ export class TraceLifecycle {
     const turn = this.turns.get(message.sessionID)
     if (!turn) return
 
-    const parts = [...(this.parts.get(message.id)?.values() ?? [])]
-    this.parts.delete(message.id)
-    const outputText = textFromParts(parts)
-    if (outputText) {
+    const parts = [...(this.parts.get(key)?.values() ?? [])]
+    this.parts.delete(key)
+    const output = messageState("assistant", parts, this.config)
+    const outputText = output.text
+    if (output.length) {
+      turn.outputLength = output.length
       turn.outputText = outputText
-      turn.outputMessages = messagePayload("assistant", parts, this.config)
+      turn.outputMessages = output.messages
     }
     turn.responseModel = message.modelID
     turn.responseProvider = message.providerID
@@ -727,21 +727,21 @@ export class TraceLifecycle {
     turn.usage.cacheRead += message.tokens.cache.read
     turn.usage.cacheWrite += message.tokens.cache.write
 
-    if (turn.activeLlm) this.finishLlm(turn, message, message.error ? "error" : "ok", parts)
+    if (turn.activeLlm) this.finishLlm(turn, message, message.error ? "error" : "ok", output)
     await this.log("debug", "assistant message completed", {
       sessionID: message.sessionID,
       messageID: message.id,
       providerID: message.providerID,
       modelID: message.modelID,
       finishReason: turn.finishReason,
-      outputLength: outputText.length,
+      outputLength: output.length,
       inputTokens: message.tokens.input,
       outputTokens: message.tokens.output,
       reasoningTokens: message.tokens.reasoning,
       hasError: Boolean(message.error),
     })
 
-    if (outputText && finishReason(message.finish) !== "tool_call") {
+    if (output.length && finishReason(message.finish) !== "tool_call") {
       const completedAt = message.time.completed ?? Date.now()
       const outputPreview = preview(outputText, this.config.maxAttributeLength)
       const span = this.runtime.tracer.startSpan(
@@ -751,14 +751,13 @@ export class TraceLifecycle {
           attributes: attributes({
             "gen_ai.conversation.id": message.sessionID,
             session_id: message.sessionID,
-            "gen_ai.output.messages": messagePayload("assistant", parts, this.config),
+            "gen_ai.output.messages": output.messages,
             "gen_ai.output.type": "text",
             "gen_ai.provider.name": message.providerID,
             "gen_ai.request.model": message.modelID,
             "gen_ai.response.model": message.modelID,
-            output_preview:
-              this.config.captureContent === "none" ? undefined : outputPreview.value,
-            output_length: outputPreview.length,
+            output_preview: outputPreview.value || undefined,
+            output_length: output.length,
             output_kind: "text",
             status: message.error ? "error" : "ok",
             "error.type": message.error ? errorType(message.error) : undefined,
@@ -767,7 +766,7 @@ export class TraceLifecycle {
         turn.context,
       )
       if (message.error) {
-        span.setStatus({ code: SpanStatusCode.ERROR, message: this.config.captureContent === "none" ? undefined : errorMessage(message.error) })
+        span.setStatus({ code: SpanStatusCode.ERROR, message: capturedError(this.config, message.error) })
       } else {
         span.setStatus({ code: SpanStatusCode.OK })
       }
@@ -779,11 +778,11 @@ export class TraceLifecycle {
     turn: TurnState,
     message: AssistantMessageLike | undefined,
     status: "ok" | "error" | "unset",
-    parts: PartLike[] = [],
+    output: LlmInputState = { text: "", length: 0 },
   ): void {
     const llm = turn.activeLlm
     if (!llm) return
-    const outputText = textFromParts(parts)
+    const outputText = output.text
     const outputPreview = preview(outputText, this.config.maxAttributeLength)
     llm.span.setAttributes(
       attributes({
@@ -797,26 +796,21 @@ export class TraceLifecycle {
         "gen_ai.response.finish_reasons": finishReason(message?.finish)
           ? [finishReason(message?.finish)]
           : undefined,
-        "gen_ai.output.messages": messagePayload("assistant", parts, this.config),
-        "gen_ai.output.type": outputText ? "text" : undefined,
-        output_preview:
-          this.config.captureContent === "none" ? undefined : outputPreview.value,
-        output_length: outputPreview.length,
+        "gen_ai.output.messages": output.messages,
+        "gen_ai.output.type": output.length ? "text" : undefined,
+        output_preview: outputPreview.value || undefined,
+        output_length: output.length,
         output_kind: finishReason(message?.finish) === "tool_call" ? "tool_call" : "text",
         "gen_ai.response.cost": message?.cost,
         status,
         "error.type": message?.error ? errorType(message.error) : undefined,
         "error.message": message?.error
-          ? captureText(
-              errorMessage(message.error) ?? "",
-              this.config.captureContent,
-              this.config.maxAttributeLength,
-            )
+          ? capturedError(this.config, message.error)
           : undefined,
       }),
     )
     if (status === "error") {
-      llm.span.setStatus({ code: SpanStatusCode.ERROR, message: this.config.captureContent === "none" ? undefined : errorMessage(message?.error) })
+      llm.span.setStatus({ code: SpanStatusCode.ERROR, message: capturedError(this.config, message?.error) })
     } else if (status === "ok") {
       llm.span.setStatus({ code: SpanStatusCode.OK })
     }
@@ -853,7 +847,7 @@ export class TraceLifecycle {
       providerID: llm.provider,
       status,
       durationMs: Math.max(0, endedAt - llm.startedAt),
-      outputLength: outputText.length,
+      outputLength: output.length,
       errorType: message?.error ? errorType(message.error) : undefined,
     })
   }
@@ -875,13 +869,12 @@ export class TraceLifecycle {
     turn.span.setAttributes(
       attributes({
         "gen_ai.output.messages": turn.outputMessages,
-        "gen_ai.output.type": turn.outputText ? "text" : undefined,
+        "gen_ai.output.type": turn.outputLength ? "text" : undefined,
         "gen_ai.response.model": turn.responseModel,
         "gen_ai.provider.name": turn.responseProvider,
         "gen_ai.response.finish_reasons": turn.finishReason ? [turn.finishReason] : undefined,
-        output_preview:
-          this.config.captureContent === "none" ? undefined : outputPreview.value,
-        output_length: outputPreview.length,
+        output_preview: outputPreview.value || undefined,
+        output_length: turn.outputLength,
         "gen_ai.usage.input_tokens": turn.usage.input,
         "gen_ai.usage.output_tokens": turn.usage.output,
         "gen_ai.usage.reasoning.output_tokens": turn.usage.reasoning,
@@ -889,21 +882,17 @@ export class TraceLifecycle {
         "gen_ai.usage.cache_write.input_tokens": turn.usage.cacheWrite,
         tool_count: turn.toolCount,
         final_status: finalStatus,
-        "session.title": this.config.captureContent === "none" ? undefined : session?.title,
+        "session.title": session?.title,
         session_updated_at: session?.updated,
         status: error || finalStatus === "cancelled" ? "error" : "ok",
         "error.type": error ? errorType(error) : undefined,
         "error.message": error
-          ? captureText(
-              errorMessage(error) ?? "",
-              this.config.captureContent,
-              this.config.maxAttributeLength,
-            )
+          ? capturedError(this.config, error)
           : undefined,
       }),
     )
     if (error) {
-      turn.span.setStatus({ code: SpanStatusCode.ERROR, message: this.config.captureContent === "none" ? undefined : errorMessage(error) })
+      turn.span.setStatus({ code: SpanStatusCode.ERROR, message: capturedError(this.config, error) })
     } else {
       turn.span.setStatus({ code: SpanStatusCode.OK })
     }
@@ -917,6 +906,9 @@ export class TraceLifecycle {
     turn.span.end()
     this.turns.delete(turn.sessionID)
     this.llmInputs.delete(turn.sessionID)
+    for (const [key, items] of this.parts) {
+      if (items.values().next().value?.sessionID === turn.sessionID) this.parts.delete(key)
+    }
     void this.log("info", "turn finished", {
       sessionID: turn.sessionID,
       finalStatus,
@@ -925,7 +917,6 @@ export class TraceLifecycle {
       outputTokens: turn.usage.output,
       reasoningTokens: turn.usage.reasoning,
       errorType: error ? errorType(error) : undefined,
-      errorMessage: error ? errorMessage(error) : undefined,
     })
   }
 
@@ -1010,8 +1001,10 @@ export class TraceLifecycle {
       context: this.runtime.contextFor(span),
       startedAt,
       inputText: "",
+      inputLength: 0,
       inputMessages: undefined,
       outputText: "",
+      outputLength: 0,
       toolCount: 0,
       usage: { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
     }
@@ -1019,12 +1012,21 @@ export class TraceLifecycle {
     return turn
   }
 
-  private storeParts(parts: PartLike[]): void {
-    for (const part of parts) {
-      const items = this.parts.get(part.messageID) ?? new Map<string, PartLike>()
-      items.set(part.id, part)
-      this.parts.set(part.messageID, items)
-    }
+  private messageKey(sessionID: string, messageID: string): string {
+    return JSON.stringify([sessionID, messageID])
+  }
+
+  private storePart(part: PartLike): void {
+    const { id, sessionID, messageID, type, tool, callID } = part
+    const key = this.messageKey(sessionID, messageID)
+    if (!this.turns.has(sessionID) || this.completedMessages.has(key)) return
+    const items = this.parts.get(key) ?? new Map<string, PartLike>()
+    if (items.size >= 100 && !items.has(id)) return
+    const text = this.allows("assistantOutput") && (part.text?.length ?? 0) <= 262144 ? part.text : undefined
+    const input = this.allows("toolArguments") ? part.state?.input : undefined
+    items.set(id, { id, sessionID, messageID, type, tool, callID, text,
+      textLength: part.text?.length, state: input ? { input } : undefined })
+    this.parts.set(key, items)
   }
 
   private toolKey(sessionID: string, callID: string): string {
@@ -1036,6 +1038,7 @@ export class TraceLifecycle {
     const values = args as Record<string, unknown>
     const command = values.command ?? values.cmd ?? values.path ?? values.filePath
     if (typeof command !== "string") return undefined
-    return stringifySanitized(`${tool} ${command}`, this.config.maxAttributeLength)
+    const text = derived(this.config, "toolArguments", "tool_command", `${tool} ${command}`)
+    return text ? serialize(this.config, text) : undefined
   }
 }

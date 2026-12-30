@@ -130,3 +130,49 @@ describe("OpenCode 2.6 event stream", () => {
     }
   })
 })
+
+it.each(["preview", "full"])("filters native step content before %s clipping and replay", async captureContent => {
+  const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs")
+  const { tmpdir } = await import("node:os")
+  const { join } = await import("node:path")
+  const directory = mkdtempSync(join(tmpdir(), "native-privacy-"))
+  vi.stubEnv("OPENCODE_HOME", directory)
+  const { provider, exporter } = mockRuntime()
+  const step = { assistantMessageID: "a" }
+  const tokens = { input: 7, output: 2, reasoning: 0, cache: { read: 0, write: 0 } }
+  const now = Date.now()
+  const events = [
+    ["inbox.enqueued", { inboxID: "u", item: { type: "user", payload: { text: "number 123456789012" } } }],
+    ["inbox.delivered", { inboxID: "u" }],
+    ["step.started", { ...step, started: now, agent: "build", model: { id: "model", providerID: "local" } }],
+    ["text.ended", { ...step, ordinal: 0, text: "answer 123456789012 PRIVATE" + "x".repeat(1500) }],
+    ["step.ended", { ...step, finish: "stop", tokens }],
+    ["execution.succeeded", {}],
+  ] as const
+  const subscribe = vi.fn(async function* () {
+    for (const [seq, [name, fields]] of events.entries()) {
+      yield { type: "session." + name, created: now + seq, durable: { seq }, data: { sessionID: "s", ...fields } }
+    }
+  })
+  try {
+    writeFileSync(join(directory, "gtrace.json"), JSON.stringify({
+      captureContent, privacy: {
+        defaults: { rules: [{ id: "long", category: "assistantOutput", pattern: "PRIVATEx+$", action: "mask" }] },
+        agents: { opencode: { rules: [{
+          id: "n", category: "userInput", pattern: "\\b[0-9]{12}\\b", action: "replace", replacement: "[BANK_CARD]",
+        }] } },
+      },
+    }))
+    const cleanup = await plugin.setup({ location: { directory }, options: { maxAttributeLength: 128 }, event: { subscribe } })
+    await vi.waitFor(() => expect(exporter.getFinishedSpans()).toHaveLength(3))
+    const attrs = exporter.getFinishedSpans().map(span => span.attributes)
+    for (const a of attrs) expect(a.output_preview).toBe("answer 123456789012 [REDACTED]")
+    expect(attrs.filter(a => a.input_preview === "number [BANK_CARD]")).toHaveLength(2)
+    expect(JSON.stringify(attrs)).not.toMatch(/number 123456789012|PRIVATE/)
+    await cleanup!()
+  } finally {
+    vi.unstubAllEnvs()
+    await provider.shutdown()
+    rmSync(directory, { recursive: true, force: true })
+  }
+})

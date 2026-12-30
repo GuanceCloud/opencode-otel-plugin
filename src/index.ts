@@ -18,6 +18,10 @@ const PERSISTED_MESSAGES = new Set([
 async function initialize(directory: string, options: Record<string, unknown>) {
   const config = resolveConfig(options, process.env, { cwd: directory })
   const fileLog = createFileLogger(config)
+  if (config.configSourceWarnings.length) {
+    const location = config.configSourceWarnings.find(w => w.startsWith("PRIVACY_POLICY_INVALID"))
+    await fileLog("warn", location ?? "PRIVACY_POLICY_INVALID at gtrace.json", undefined)
+  }
   if (!config.enabled) {
     await fileLog("info", "gtrace disabled", undefined)
     return undefined

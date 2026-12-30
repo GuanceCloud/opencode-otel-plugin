@@ -1,18 +1,19 @@
 import type { ContentCaptureMode } from "./config.js"
 
-const SECRET_KEY_PATTERN =
-  /(?:authorization|proxy-authorization|cookie|set-cookie|api[-_.]?key|access[-_.]?token|refresh[-_.]?token|id[-_.]?token|password|passwd|secret|private[-_.]?key|client[-_.]?secret)/i
+export const SECRET_KEY_PATTERN =
+  /(?:authorization|proxy-authorization|cookie|set-cookie|api[-_.]?key|access[-_.]?token|refresh[-_.]?token|id[-_.]?token|password|passwd|secret|private[-_.]?key|client[-_.]?secret|token|credential|access[-_.]?key)/i
 
 const INLINE_SECRET_PATTERNS: Array<[RegExp, string]> = [
+  [/\b((?:proxy-)?authorization|cookie)["']?\s*[:=]\s*[^\r\n]+/gi, "$1: [REDACTED]"],
   [/\b(?:sk|rk|pk)-[A-Za-z0-9_-]{12,}\b/g, "[REDACTED_TOKEN]"],
   [/\bBearer\s+[A-Za-z0-9._~+/-]+=*\b/gi, "Bearer [REDACTED]"],
   [
-    /\b(authorization|api[-_]?key|access[-_]?token|refresh[-_]?token|password|secret)\b\s*[:=]\s*["']?[^,\s"']+/gi,
+    /\b(api[-_]?key|access[-_]?token|refresh[-_]?token|password|passwd|secret|token)\b["']?\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^,\s"']+)/gi,
     "$1=[REDACTED]",
   ],
 ]
 
-function redactText(value: string): string {
+export function redactText(value: string): string {
   let result = value
   for (const [pattern, replacement] of INLINE_SECRET_PATTERNS) {
     result = result.replace(pattern, replacement)
@@ -20,16 +21,17 @@ function redactText(value: string): string {
   return result
 }
 
-function sanitizeUnknown(value: unknown, seen: WeakSet<object>): unknown {
+function sanitizeUnknown(value: unknown, seen: WeakSet<object>, depth = 0): unknown {
+  if (depth > 16) return "[TRUNCATED_DEPTH]"
   if (typeof value === "string") return redactText(value)
   if (value === null || typeof value !== "object") return value
   if (seen.has(value)) return "[Circular]"
   seen.add(value)
-  if (Array.isArray(value)) return value.map((item) => sanitizeUnknown(item, seen))
+  if (Array.isArray(value)) return value.map((item) => sanitizeUnknown(item, seen, depth + 1))
 
-  const output: Record<string, unknown> = {}
+  const output: Record<string, unknown> = Object.create(null)
   for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-    output[key] = SECRET_KEY_PATTERN.test(key) ? "[REDACTED]" : sanitizeUnknown(item, seen)
+    output[key] = SECRET_KEY_PATTERN.test(key) ? "[REDACTED]" : sanitizeUnknown(item, seen, depth + 1)
   }
   return output
 }

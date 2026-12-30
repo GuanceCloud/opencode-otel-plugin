@@ -39,7 +39,7 @@ function readJsonObject(file, fallback = {}) {
   if (!fs.existsSync(file)) return { ...fallback };
   const raw = fs.readFileSync(file, "utf8").trim();
   if (!raw) return { ...fallback };
-  const parsed = JSON.parse(raw);
+  const parsed = parseJson(raw, null);
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error(`Expected JSON object in ${file}`);
   }
@@ -75,7 +75,11 @@ function writeOpencodeConfig(options) {
     if (typeof source !== "string") return true;
     if (source !== normalizedPluginUrl && source !== pluginName &&
         !source.startsWith(pluginName + "@") && source !== process.env.OPENCODE_PLUGIN_DIR_RUNTIME) return true;
-    if (settings && typeof settings === "object") Object.assign(previous, settings);
+    if (settings && typeof settings === "object") {
+      const disabled = previous.captureContent === "none";
+      Object.assign(previous, settings);
+      if (disabled) previous.captureContent = "none";
+    }
     return false;
   };
   const plugins = Array.isArray(config.plugin) ? config.plugin.filter(keep) : [];
@@ -129,9 +133,14 @@ function installMimoRuntime() {
   const pluginDir = process.env.OPENCODE_PLUGIN_DIR_RUNTIME;
   const file = path.join(pluginDir, "mimo-options.json");
   if (process.env.OPENCODE_NO_CONFIG_RUNTIME === "1" && fs.existsSync(file)) return;
+  const previous = readJsonObject(file);
+  const runtime = readJsonObject(process.env.GTRACE_CONFIG_FILE_RUNTIME);
+  const saved = runtime.captureContent ?? runtime.capture_content;
   writeJson(file, {
+    ...previous,
     configDir: path.dirname(process.env.GTRACE_CONFIG_FILE_RUNTIME),
-    captureContent: process.env.OPENCODE_CAPTURE_CONTENT_RUNTIME || "preview",
+    captureContent: process.env.OPENCODE_CAPTURE_CONTENT_RUNTIME ||
+      (saved === "none" ? saved : previous.captureContent || saved || process.env.MIMOCODE_OTEL_CAPTURE_CONTENT || "preview"),
   });
 }
 
@@ -150,8 +159,9 @@ function writeGtraceConfig(options) {
 
   const config = readJsonObject(configFile, {});
 
-  if (process.env.OPENCODE_VARIANT_RUNTIME === "opencode" && process.env.OPENCODE_CAPTURE_CONTENT_RUNTIME) {
+  if (process.env.OPENCODE_CAPTURE_CONTENT_RUNTIME) {
     config.captureContent = process.env.OPENCODE_CAPTURE_CONTENT_RUNTIME;
+    delete config.capture_content;
   }
 
   if (typeof scriptEnabled === "boolean") {
