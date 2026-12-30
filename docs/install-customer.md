@@ -127,7 +127,7 @@ If you want to pin a fixed version, replace `latest` with a specific release tag
 
 ```bash
 curl -fsSL https://github.com/GuanceCloud/opencode-otel-plugin/releases/latest/download/install-release.sh \
-  | bash -s -- v0.1.7 \
+  | bash -s -- v0.1.9 \
       --endpoint https://llm-openway.guance.com \
       --x-token <your-token>
 ```
