@@ -1,6 +1,6 @@
 # Telemetry privacy
 
-These rules and the offline checker require a build after v0.1.7. They
+These rules and the offline checker require v0.1.8 or later. They
 apply to this plugin only. Configure host transcripts and other exporters
 separately. Restart the host after edits.
 

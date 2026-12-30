@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.1.8] - 2026-12-30
+
+OpenCode and MiMo can redact telemetry by content category and validate rules offline. Invalid policies suppress captured content. See [Telemetry privacy](docs/telemetry-privacy.md).
+
 ## [0.1.7] - 2026-12-28
 
 Collect OpenCode 2 session events, including model usage and tool calls. Verified locally with OpenCode 2.6.7.
