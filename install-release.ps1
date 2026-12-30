@@ -32,6 +32,14 @@ function Resolve-ReleaseRef([string]$InputVersion) {
 }
 
 function Get-ArchiveUrl([string]$Ref) {
+  if (-not [string]::IsNullOrWhiteSpace($env:OSS_ENDPOINT)) {
+    $BaseUrl = $env:OSS_ENDPOINT.Trim().TrimEnd('/')
+    $Asset = $ReleaseAssetName
+    if ($Ref -ne "latest" -and -not $env:OPENCODE_OTEL_RELEASE_ASSET_NAME) {
+      $Asset = "opencode-otel-plugin-$Ref.tar.gz"
+    }
+    return "$BaseUrl/opencode-otel-plugin/$Asset"
+  }
   if ($Ref -eq "latest") {
     return "https://github.com/$Repo/releases/latest/download/$ReleaseAssetName"
   }
