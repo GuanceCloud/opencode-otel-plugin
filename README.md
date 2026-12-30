@@ -10,6 +10,8 @@ It follows the same overall delivery model as `codex-otel-plugin`:
 - dual export for traces and metrics
 - fail-open behavior that does not block the host
 
+[Telemetry privacy](docs/telemetry-privacy.md) covers OpenCode and MiMo capture modes, category rules and offline validation in builds after v0.1.7.
+
 ## What it exports
 
 Each user turn is modeled as one trace:
@@ -33,7 +35,7 @@ Derived metrics:
 ## Requirements
 
 - OpenCode 1.18+
-- Node.js 20+ for the installer config helper only
+- Node.js 20+ for the installer and offline privacy check
 - Linux/macOS with `bash`, `curl`, `tar`, and `gzip`
 - Windows PowerShell 5.1+ or PowerShell 7+, with `tar.exe`
 

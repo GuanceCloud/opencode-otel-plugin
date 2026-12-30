@@ -51,7 +51,7 @@ const types: Array<keyof Payloads> = [
   "session.deleted",
 ]
 
-type Prompt = { id: string; text: string; created: number }
+type Prompt = { id: string; text?: string; textLength: number; created: number }
 interface Execution {
   prompt?: Prompt
   active: boolean
@@ -71,7 +71,13 @@ export function subscribe(ctx: V2Context, lifecycle: TraceLifecycle) {
     if (!sessionID || durable.seq <= (sequence.get(sessionID) ?? -1)) return
     sequence.set(sessionID, durable.seq)
     if (type === "session.inbox.enqueued") {
-      if (data.item.type === "user") pending.set(data.inboxID, { id: data.inboxID, text: data.item.payload.text, created })
+      if (data.item.type === "user") {
+        const textLength = data.item.payload.text.length
+        pending.set(data.inboxID, {
+          id: data.inboxID, created, textLength,
+          text: lifecycle.allows("userInput") && textLength <= 262144 ? data.item.payload.text : undefined,
+        })
+      }
       return
     }
     if (type === "session.inbox.cancelled") {
@@ -104,11 +110,11 @@ export function subscribe(ctx: V2Context, lifecycle: TraceLifecycle) {
       const { agent, model, started } = data
       if (agent === "title" || run.step?.id === messageID) return
       if (run.prompt) {
-        const { id, text, created } = run.prompt
+        const { id, text, textLength, created } = run.prompt
         const ref = { modelID: model.id, providerID: model.providerID }
         await lifecycle.onChatMessage({ sessionID, agent, model: ref, variant: model.variant }, {
           message: { sessionID, id, role: "user", time: { created }, agent, model: ref },
-          parts: [{ id, sessionID, messageID: id, type: "text", text }],
+          parts: [{ id, sessionID, messageID: id, type: "text", text, textLength }],
         })
         run.prompt = undefined
         run.active = true
@@ -141,7 +147,8 @@ export function subscribe(ctx: V2Context, lifecycle: TraceLifecycle) {
         break
       case "session.tool.success":
         if (tool) await lifecycle.onToolAfter({ sessionID, callID, tool, args: undefined }, {
-          title: "", output: data.content.map((item) => item.text).join("\n"), metadata: data.metadata,
+          title: "", metadata: data.metadata,
+          output: lifecycle.allows("toolResults") ? data.content.map(item => item.text).join("\n") : "",
         })
         run.tools.delete(callID)
         break

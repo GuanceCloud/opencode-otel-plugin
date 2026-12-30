@@ -1,3 +1,4 @@
+import { checkCaptureMode, parsePrivacy, PolicyError, type Policy } from "./privacy.js"
 import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { isAbsolute, join } from "node:path"
@@ -19,6 +20,8 @@ export interface PluginConfig {
   agentId: string
   agentName: string
   agentVersion: string
+  privacy: Policy
+  privacyCurrent: () => boolean
   captureContent: ContentCaptureMode
   maxAttributeLength: number
   batchDelayMs: number
@@ -68,7 +71,7 @@ function endpointValue(value: unknown, fallback: string): string {
 
 function captureMode(value: unknown): ContentCaptureMode {
   if (value === "none" || value === "preview" || value === "full") return value
-  return "preview"
+  return value === undefined ? "preview" : "none"
 }
 
 function resourceAttributes(value: unknown): Record<string, string | number | boolean> {
@@ -137,7 +140,6 @@ function readJsonIfExists(file: string): {
 } {
   try {
     const content = readFileSync(file, "utf8").replace(/^\uFEFF/, "")
-    if (!content.trim()) return { values: {}, loaded: true }
     const parsed = JSON.parse(content)
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       return { values: {}, loaded: true, warning: `config file is not a JSON object: ${file}` }
@@ -164,6 +166,8 @@ function resolveGtraceConfig(context: ResolveConfigContext): {
   values: Record<string, unknown>
   loadedFiles: string[]
   warnings: string[]
+  privacy: Policy
+  privacyCurrent: () => boolean
 } {
   const home = context.home ?? homedir()
   const cwd = context.cwd ?? process.cwd()
@@ -179,12 +183,39 @@ function resolveGtraceConfig(context: ResolveConfigContext): {
   const warnings = [globalConfig.warning, localConfig.warning].filter(
     (item): item is string => typeof item === "string" && item.length > 0,
   )
+  const files = [globalConfig, localConfig]
+  const policies = files.filter(file => file.values.privacy !== undefined)
+  let privacy: Policy = { categories: {}, rules: [] }
+  try {
+    for (const { values } of files) checkCaptureMode(values)
+    // Never let a checkout shadow a user policy.
+    if (policies.length > 1) throw new PolicyError("PRIVACY_POLICY_INVALID at privacy (multiple files)")
+    privacy = parsePrivacy(policies.length ? policies[0]!.values.privacy : {}, context.variant ?? "opencode")
+  } catch (error) {
+    warnings.push(error instanceof PolicyError ? error.message : "PRIVACY_POLICY_INVALID at privacy")
+  }
+  // Once a policy changes, discard stale batches (including SDK retries) until restart.
+  function snapshot(files: typeof globalConfig[]) {
+    return JSON.stringify(files.map(({ values, warning }) =>
+      ({ warning, privacy: values.privacy, mode: values.captureContent, alias: values.capture_content })))
+  }
+  let original: string | undefined
+  try { original = snapshot(files) } catch { warnings.push("PRIVACY_POLICY_INVALID at privacy") }
+  let current = true
+  const privacyCurrent = () => {
+    if (!current || !original) return false
+    try {
+      current = original === snapshot([readJsonIfExists(globalFile), readJsonIfExists(localFile)])
+    } catch { current = false }
+    return current
+  }
   return {
+    privacy,
+    privacyCurrent,
     values: {
       ...globalConfig.values,
       ...localConfig.values,
-      // A project file cannot relax a user-level opt-out.
-      ...(globalConfig.values.captureContent === "none" || globalConfig.values.capture_content === "none"
+      ...(files.some(({ values }) => values.captureContent === "none" || values.capture_content === "none")
         ? { captureContent: "none" } : {}),
     },
     loadedFiles,
@@ -243,7 +274,7 @@ export function resolveConfig(
 ): PluginConfig {
   const variant = options.variant === "mimo" ? "mimo" : "opencode"
   const home = context.home ?? homedir()
-  let configDir = join(home, ".config", "opencode")
+  let configDir = context.configDir || env.OPENCODE_HOME || join(home, ".config", "opencode")
   if (variant === "mimo") {
     if (env.MIMOCODE_HOME && !isAbsolute(env.MIMOCODE_HOME)) throw new Error("MIMOCODE_HOME must be an absolute path")
     const explicitDir = stringValue(options.configDir, env.MIMOCODE_CONFIG_DIR || "")
@@ -260,7 +291,7 @@ export function resolveConfig(
   }
   const gtrace = resolveGtraceConfig({ ...context, variant, configDir })
   const gtraceValues = gtrace.values
-  const savedMode = variant === "opencode" ? gtraceValues.captureContent ?? gtraceValues.capture_content : undefined
+  const savedMode = gtraceValues.captureContent ?? gtraceValues.capture_content
   const endpoint = endpointValue(
     options.endpoint ?? env.OPENCODE_OTEL_ENDPOINT ?? gtraceValues.endpoint ?? gtraceValues.base_url,
     DEFAULT_ENDPOINT,
@@ -348,7 +379,10 @@ export function resolveConfig(
     agentId: stringValue(options.agentId ?? env.OPENCODE_OTEL_AGENT_ID, variant),
     agentName: stringValue(options.agentName ?? env.OPENCODE_OTEL_AGENT_NAME, variant === "mimo" ? "MiMo Code" : "OpenCode"),
     agentVersion: stringValue(options.agentVersion ?? env.OPENCODE_OTEL_AGENT_VERSION, "unknown"),
-    captureContent: savedMode === "none" ? "none" : captureMode(options.captureContent ?? env.OPENCODE_OTEL_CAPTURE_CONTENT ?? savedMode),
+    privacy: gtrace.privacy,
+    privacyCurrent: gtrace.privacyCurrent,
+    captureContent: gtrace.warnings.length || [savedMode, options.captureContent, env.OPENCODE_OTEL_CAPTURE_CONTENT].includes("none")
+      ? "none" : captureMode(savedMode ?? options.captureContent ?? env.OPENCODE_OTEL_CAPTURE_CONTENT),
     maxAttributeLength: integerValue(
       options.maxAttributeLength ?? env.OPENCODE_OTEL_MAX_ATTRIBUTE_LENGTH,
       4096,

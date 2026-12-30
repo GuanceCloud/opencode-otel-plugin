@@ -42,29 +42,35 @@ function parseFrontmatter(content: string): { name?: string; description?: strin
   }
 }
 
-function findSkillPaths(value: unknown, directory: string, result = new Set<string>()): Set<string> {
-  if (typeof value === "string") {
-    for (const match of value.matchAll(SKILL_PATH_PATTERN)) {
-      const path = match[1]
-      if (path) result.add(normalizeCandidate(path, directory))
+function findSkillPaths(value: unknown, directory: string): Set<string> {
+  const result = new Set<string>()
+  let nodes = 1024, chars = 262144
+  function visit(item: unknown, depth: number) {
+    if (depth > 8 || --nodes < 0 || chars < 0 || result.size >= 32) return
+    if (typeof item === "string") {
+      if ((chars -= item.length) < 0) return
+      for (const match of item.matchAll(SKILL_PATH_PATTERN)) {
+        if (match[1]) result.add(normalizeCandidate(match[1], directory))
+        if (result.size >= 32) break
+      }
+    } else if (item && typeof item === "object") {
+      for (const key in item) {
+        if (nodes <= 0 || chars < 0 || result.size >= 32) break
+        if (Object.hasOwn(item, key)) visit((item as Record<string, unknown>)[key], depth + 1)
+      }
     }
-    return result
   }
-  if (Array.isArray(value)) {
-    for (const item of value) findSkillPaths(item, directory, result)
-    return result
-  }
-  if (value && typeof value === "object") {
-    for (const item of Object.values(value as Record<string, unknown>)) {
-      findSkillPaths(item, directory, result)
-    }
-  }
+  visit(value, 0)
   return result
 }
 
-export async function detectSkills(args: unknown, directory: string): Promise<SkillInfo[]> {
+export async function detectSkills(args: unknown, directory: string, original: unknown = args): Promise<SkillInfo[]> {
   const skills: SkillInfo[] = []
-  for (const path of findSkillPaths(args, directory)) {
+  const paths = findSkillPaths(args, directory)
+  if (!paths.size) return skills
+  const source = findSkillPaths(original, directory)
+  for (const path of paths) {
+    if (!source.has(path)) continue
     let frontmatter: ReturnType<typeof parseFrontmatter> = {}
     try {
       frontmatter = parseFrontmatter(await readFile(path, "utf8"))

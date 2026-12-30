@@ -61,7 +61,11 @@ function createTraceExporter(
 ): SpanExporter {
   const exporter = new OTLPTraceExporter({
     url: config.traceUrl,
-    headers: config.headers,
+    // The SDK invokes this for every HTTP attempt, including retries.
+    headers: async () => {
+      if (config.captureContent !== "none" && !config.privacyCurrent()) throw new Error("Privacy configuration changed")
+      return { ...config.headers }
+    },
     timeoutMillis: config.exportTimeoutMs,
   })
   return {
@@ -70,13 +74,10 @@ function createTraceExporter(
         if (result.code === ExportResultCode.SUCCESS) {
           void log?.("info", "uploaded spans", {
             spans: spans.length,
-            trace_url: config.traceUrl,
           })
         } else {
           void log?.("warn", "failed", {
             phase: "upload spans",
-            error: result.error?.message ?? "unknown export error",
-            trace_url: config.traceUrl,
           })
         }
         resultCallback(result)
@@ -107,13 +108,10 @@ function createMetricExporter(
         if (result.code === ExportResultCode.SUCCESS) {
           void log?.("info", "uploaded metrics", {
             metrics: countMetricSeries(metrics),
-            metrics_url: config.metricsUrl,
           })
         } else {
           void log?.("warn", "failed", {
             phase: "upload metrics",
-            error: result.error?.message ?? "unknown export error",
-            metrics_url: config.metricsUrl,
           })
         }
         resultCallback(result)
@@ -244,8 +242,6 @@ export function createTelemetry(config: PluginConfig, log?: LifecycleLogger): Te
       } catch (error) {
         await log?.("warn", "failed", {
           phase: "forceFlush",
-          error:
-            error instanceof Error ? error.message : typeof error === "string" ? error : "unknown",
         })
         throw error
       }
@@ -256,8 +252,6 @@ export function createTelemetry(config: PluginConfig, log?: LifecycleLogger): Te
       } catch (error) {
         await log?.("warn", "failed", {
           phase: "shutdown",
-          error:
-            error instanceof Error ? error.message : typeof error === "string" ? error : "unknown",
         })
         throw error
       }

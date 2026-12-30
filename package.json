@@ -18,6 +18,7 @@
   "files": [
     "dist",
     "README.md",
+    "docs/telemetry-privacy.md",
     "scripts/install-config.mjs"
   ],
   "scripts": {
@@ -37,7 +38,8 @@
     "@opentelemetry/resources": "2.10.0",
     "@opentelemetry/sdk-metrics": "2.10.0",
     "@opentelemetry/sdk-trace-base": "2.10.0",
-    "jsonc-parser": "^3.3.1"
+    "jsonc-parser": "^3.3.1",
+    "re2js": "2.13.1"
   },
   "devDependencies": {
     "@opencode-ai/plugin": "1.18.8",

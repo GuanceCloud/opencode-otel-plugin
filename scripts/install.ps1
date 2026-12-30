@@ -119,6 +119,10 @@ Copy-Item -LiteralPath $PackagePath -Destination (Join-Path $PluginDir "package.
 if (Test-Path -LiteralPath (Join-Path $RepoRoot "package-lock.json") -PathType Leaf) {
   Copy-Item -LiteralPath (Join-Path $RepoRoot "package-lock.json") -Destination (Join-Path $PluginDir "package-lock.json")
 }
+if (Test-Path -LiteralPath (Join-Path $RepoRoot "docs/telemetry-privacy.md") -PathType Leaf) {
+  [IO.Directory]::CreateDirectory((Join-Path $PluginDir "docs")) | Out-Null
+  Copy-Item -LiteralPath (Join-Path $RepoRoot "docs/telemetry-privacy.md") -Destination (Join-Path $PluginDir "docs/telemetry-privacy.md")
+}
 if (Test-Path -LiteralPath (Join-Path $RepoRoot "README.md") -PathType Leaf) {
   Copy-Item -LiteralPath (Join-Path $RepoRoot "README.md") -Destination (Join-Path $PluginDir "README.md")
 }
@@ -150,7 +154,7 @@ if (-not $NoConfig) {
   Write-InstallLog "updated $Variant config: $OpenCodeConfig"
 
   $ScriptEnabled = if ($EnableScript) { "true" } elseif ($DisableScript) { "false" } else { "" }
-  if ($Endpoint -or (Test-Path -LiteralPath $ConfigFile) -or $ScriptEnabled) {
+  if ($Endpoint -or (Test-Path -LiteralPath $ConfigFile) -or $ScriptEnabled -or $CaptureContent) {
     $env:GTRACE_CONFIG_FILE_RUNTIME = $ConfigFile
     $env:GTRACE_ENDPOINT_RUNTIME = $Endpoint
     $env:GTRACE_TRACE_PATH_RUNTIME = $TracePath

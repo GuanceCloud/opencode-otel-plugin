@@ -13,7 +13,10 @@ const MiMoOtelPlugin: Plugin = async (input, options = {}) => {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") return {}
     }
-    return await OpenCodeOtelPlugin(input, { ...installedOptions, ...options, variant: "mimo" })
+    return await OpenCodeOtelPlugin(input, {
+      ...installedOptions, ...options, variant: "mimo",
+      ...(installedOptions.captureContent === "none" ? { captureContent: "none" } : {}),
+    })
   } catch {
     // Telemetry initialization must not prevent the host from starting. Avoid
     // printing errors because configuration and exporter errors may contain secrets.
